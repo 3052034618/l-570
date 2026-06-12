@@ -201,7 +201,7 @@ class Transaction(Base):
     __tablename__ = "transactions"
 
     id = Column(Integer, primary_key=True, index=True)
-    bill_id = Column(Integer, ForeignKey("bills.id"), nullable=False)
+    bill_id = Column(Integer, ForeignKey("bills.id"), nullable=True)
     amount = Column(Float, nullable=False)
     transaction_type = Column(String(20), nullable=False)
     payment_method = Column(String(20))

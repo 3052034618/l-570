@@ -1,6 +1,7 @@
 from datetime import date, timedelta
 from sqlalchemy.orm import Session
-from models import CarePlan, CareTask, Nurse, AlertWorkOrder, Notification
+from models import CarePlan, CareTask, Nurse, AlertWorkOrder, BedAssignment, Bed
+from services.notification_manager import create_notification_sync
 
 
 CARE_TEMPLATES = {
@@ -49,20 +50,63 @@ def generate_care_plan(db: Session, elderly_id: int, disability_level: int, medi
     return plan
 
 
+def _get_facility_elderly_ids(db: Session, facility_id: int) -> list:
+    assignments = db.query(BedAssignment).filter(
+        BedAssignment.status == "active",
+    ).join(Bed, BedAssignment.bed_id == Bed.id).filter(
+        Bed.facility_id == facility_id,
+    ).all()
+    return [a.elderly_id for a in assignments]
+
+
 def assign_daily_tasks(db: Session, facility_id: int, target_date: date = None):
     if target_date is None:
         target_date = date.today()
 
-    active_plans = db.query(CarePlan).filter(CarePlan.status == "active").all()
     on_duty_nurses = db.query(Nurse).filter(
         Nurse.facility_id == facility_id,
         Nurse.status == "on_duty",
     ).all()
 
     if not on_duty_nurses:
-        return []
+        return {
+            "success": False,
+            "reason": "no_nurses_on_duty",
+            "message": f"院区{facility_id}当前无当班护工，无法分配护理任务",
+            "facility_id": facility_id,
+            "task_count": 0,
+            "tasks": [],
+        }
+
+    facility_elderly_ids = _get_facility_elderly_ids(db, facility_id)
+
+    if not facility_elderly_ids:
+        return {
+            "success": False,
+            "reason": "no_resident_elderly",
+            "message": f"院区{facility_id}当前无入住老人",
+            "facility_id": facility_id,
+            "task_count": 0,
+            "tasks": [],
+        }
+
+    active_plans = db.query(CarePlan).filter(
+        CarePlan.status == "active",
+        CarePlan.elderly_id.in_(facility_elderly_ids),
+    ).all()
+
+    if not active_plans:
+        return {
+            "success": False,
+            "reason": "no_active_care_plans",
+            "message": f"院区{facility_id}当前无活跃护理计划",
+            "facility_id": facility_id,
+            "task_count": 0,
+            "tasks": [],
+        }
 
     created_tasks = []
+    skipped_existing = 0
     nurse_idx = 0
 
     for plan in active_plans:
@@ -71,13 +115,14 @@ def assign_daily_tasks(db: Session, facility_id: int, target_date: date = None):
             CareTask.task_date == target_date,
         ).first()
         if existing:
+            skipped_existing += 1
             continue
 
         freq_map = {"每日1次": 1, "每日2次": 2, "每日3次": 3, "每日4次": 4}
         required = freq_map.get(plan.frequency, 1)
 
         items = plan.daily_care_items.split(",")
-        for i, item in enumerate(items):
+        for item in items:
             nurse = on_duty_nurses[nurse_idx % len(on_duty_nurses)]
             nurse_idx += 1
 
@@ -95,10 +140,32 @@ def assign_daily_tasks(db: Session, facility_id: int, target_date: date = None):
             created_tasks.append(task)
 
     db.commit()
-    return created_tasks
+    for task in created_tasks:
+        db.refresh(task)
+
+    return {
+        "success": True,
+        "reason": "ok",
+        "message": f"院区{facility_id}已成功分配{len(created_tasks)}条护理任务",
+        "facility_id": facility_id,
+        "task_count": len(created_tasks),
+        "skipped_existing": skipped_existing,
+        "nurse_count": len(on_duty_nurses),
+        "elderly_count": len(facility_elderly_ids),
+        "tasks": [
+            {
+                "id": t.id,
+                "care_plan_id": t.care_plan_id,
+                "nurse_id": t.nurse_id,
+                "task_type": t.task_type,
+                "required_count": t.required_count,
+            }
+            for t in created_tasks
+        ],
+    }
 
 
-def check_incomplete_care(db: Session, check_date: date = None):
+def check_incomplete_care(db: Session, check_date: date = None, facility_id: int = None):
     if check_date is None:
         check_date = date.today()
 
@@ -107,10 +174,17 @@ def check_incomplete_care(db: Session, check_date: date = None):
 
     alerts_created = []
 
-    tasks_yesterday = db.query(CareTask).filter(
+    query = db.query(CareTask).filter(
         CareTask.task_date == yesterday,
         CareTask.completed_count < CareTask.required_count,
-    ).all()
+    )
+
+    if facility_id:
+        query = query.join(Nurse, CareTask.nurse_id == Nurse.id).filter(
+            Nurse.facility_id == facility_id,
+        )
+
+    tasks_yesterday = query.all()
 
     for task_y in tasks_yesterday:
         task_dby = db.query(CareTask).filter(
@@ -127,26 +201,28 @@ def check_incomplete_care(db: Session, check_date: date = None):
             ).first()
 
             if not existing_alert:
+                nurse = task_y.nurse
                 alert = AlertWorkOrder(
                     elderly_id=task_y.care_plan.elderly_id,
                     nurse_id=task_y.nurse_id,
                     care_task_id=task_y.id,
                     alert_type="care_incomplete",
-                    description=f"护工{task_y.nurse.name}连续两日未完成{task_y.task_type}护理，"
+                    description=f"护工{nurse.name}连续两日未完成{task_y.task_type}护理，"
                                 f"前日完成{task_dby.completed_count}/{task_dby.required_count}，"
                                 f"昨日完成{task_y.completed_count}/{task_y.required_count}",
                     status="pending",
                 )
                 db.add(alert)
 
-                notification = Notification(
+                create_notification_sync(
+                    db=db,
                     target_type="supervisor",
-                    target_id=task_y.nurse.facility_id,
+                    target_id=nurse.facility_id if nurse else facility_id,
                     title="护理未完成预警",
-                    content=f"护工{task_y.nurse.name}连续两日未完成{task_y.task_type}护理任务，请及时处理。",
+                    content=f"护工{nurse.name}连续两日未完成{task_y.task_type}护理任务，请及时处理。",
                     notification_type="care_alert",
+                    facility_id=nurse.facility_id if nurse else facility_id,
                 )
-                db.add(notification)
                 alerts_created.append(alert)
 
     db.commit()

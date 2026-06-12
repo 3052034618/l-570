@@ -2,8 +2,9 @@ from datetime import datetime
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 from database import get_db
-from models import WaitingQueue, Assessment, Elderly, Notification
+from models import WaitingQueue, Assessment, Elderly
 from schemas import WaitingQueueJoin, WaitingQueueOut
+from services.notification_manager import create_notification_sync
 from typing import List, Optional
 
 router = APIRouter(prefix="/api/queue", tags=["轮候队列"])
@@ -43,8 +44,10 @@ def join_queue(data: WaitingQueueJoin, db: Session = Depends(get_db)):
     db.refresh(entry)
 
     _recalculate_positions(db)
+    db.refresh(entry)
 
-    notification = Notification(
+    create_notification_sync(
+        db=db,
         elderly_id=data.elderly_id,
         target_type="elderly",
         target_id=data.elderly_id,
@@ -52,8 +55,6 @@ def join_queue(data: WaitingQueueJoin, db: Session = Depends(get_db)):
         content=f"您已成功加入轮候队列，综合评分{latest_assessment.composite_score}分，当前排队位置{entry.position}。",
         notification_type="queue_status",
     )
-    db.add(notification)
-    db.commit()
 
     return entry
 

@@ -199,7 +199,7 @@ class BillOut(BaseModel):
 class PaymentRequest(BaseModel):
     bill_id: int
     payment_method: str
-    prepaid_deduction: float = 0.0
+    use_prepaid: bool = True
 
 
 class PrepaidDeposit(BaseModel):

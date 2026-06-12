@@ -3,8 +3,8 @@ from sqlalchemy.orm import Session
 from database import get_db
 from models import Departure, BedAssignment, Bill, Transaction, PrepaidAccount, Elderly
 from schemas import DepartureCreate, DepartureOut, DepartureApprove, BillOut, PaymentRequest, PrepaidDeposit
-from services.billing import process_departure, process_payment, auto_reconcile
-from typing import List
+from services.billing import process_departure, process_payment, recharge_prepaid, auto_reconcile
+from typing import List, Optional
 
 router = APIRouter(prefix="/api/billing", tags=["退住与结算"])
 
@@ -30,10 +30,18 @@ def create_departure(data: DepartureCreate, db: Session = Depends(get_db)):
 
 
 @router.get("/departures", response_model=List[DepartureOut])
-def list_departures(status: str = None, skip: int = 0, limit: int = 50, db: Session = Depends(get_db)):
+def list_departures(
+    status: Optional[str] = None,
+    elderly_id: Optional[int] = None,
+    skip: int = 0,
+    limit: int = 50,
+    db: Session = Depends(get_db),
+):
     query = db.query(Departure)
     if status:
         query = query.filter(Departure.approval_status == status)
+    if elderly_id:
+        query = query.filter(Departure.elderly_id == elderly_id)
     return query.order_by(Departure.created_at.desc()).offset(skip).limit(limit).all()
 
 
@@ -51,7 +59,13 @@ def approve_departure(departure_id: int, data: DepartureApprove, db: Session = D
 
 
 @router.get("/bills", response_model=List[BillOut])
-def list_bills(elderly_id: int = None, payment_status: str = None, skip: int = 0, limit: int = 50, db: Session = Depends(get_db)):
+def list_bills(
+    elderly_id: Optional[int] = None,
+    payment_status: Optional[str] = None,
+    skip: int = 0,
+    limit: int = 50,
+    db: Session = Depends(get_db),
+):
     query = db.query(Bill)
     if elderly_id:
         query = query.filter(Bill.elderly_id == elderly_id)
@@ -74,38 +88,31 @@ def pay_bill(data: PaymentRequest, db: Session = Depends(get_db)):
         db=db,
         bill_id=data.bill_id,
         payment_method=data.payment_method,
-        prepaid_deduction=data.prepaid_deduction,
+        use_prepaid=data.use_prepaid,
     )
     if not bill:
         raise HTTPException(status_code=404, detail="未找到该账单")
     return bill
 
 
-@router.post("/prepaid")
+@router.post("/prepaid/deposit")
 def deposit_prepaid(data: PrepaidDeposit, db: Session = Depends(get_db)):
-    elderly = db.query(Elderly).filter(Elderly.id == data.elderly_id).first()
-    if not elderly:
-        raise HTTPException(status_code=404, detail="未找到该老年人")
-
-    account = db.query(PrepaidAccount).filter(PrepaidAccount.elderly_id == data.elderly_id).first()
+    account = recharge_prepaid(db=db, elderly_id=data.elderly_id, amount=data.amount)
     if not account:
-        account = PrepaidAccount(elderly_id=data.elderly_id, balance=0.0)
-        db.add(account)
-        db.commit()
-        db.refresh(account)
-
-    account.balance += data.amount
-    db.commit()
-    db.refresh(account)
-    return {"elderly_id": data.elderly_id, "balance": account.balance, "deposited": data.amount}
+        raise HTTPException(status_code=404, detail="未找到该老年人")
+    return {
+        "elderly_id": data.elderly_id,
+        "balance": account.balance,
+        "deposited": data.amount,
+    }
 
 
 @router.get("/prepaid/{elderly_id}")
 def get_prepaid_balance(elderly_id: int, db: Session = Depends(get_db)):
     account = db.query(PrepaidAccount).filter(PrepaidAccount.elderly_id == elderly_id).first()
     if not account:
-        return {"elderly_id": elderly_id, "balance": 0.0}
-    return {"elderly_id": elderly_id, "balance": account.balance}
+        return {"elderly_id": elderly_id, "balance": 0.0, "has_account": False}
+    return {"elderly_id": elderly_id, "balance": account.balance, "has_account": True}
 
 
 @router.post("/reconcile")
@@ -115,12 +122,24 @@ def reconcile_transactions(db: Session = Depends(get_db)):
 
 
 @router.get("/transactions")
-def list_transactions(bill_id: int = None, reconciled: bool = None, skip: int = 0, limit: int = 50, db: Session = Depends(get_db)):
+def list_transactions(
+    bill_id: Optional[int] = None,
+    elderly_id: Optional[int] = None,
+    reconciled: Optional[bool] = None,
+    transaction_type: Optional[str] = None,
+    skip: int = 0,
+    limit: int = 50,
+    db: Session = Depends(get_db),
+):
     query = db.query(Transaction)
     if bill_id:
         query = query.filter(Transaction.bill_id == bill_id)
+    if elderly_id:
+        query = query.join(Bill, Transaction.bill_id == Bill.id).filter(Bill.elderly_id == elderly_id)
     if reconciled is not None:
         query = query.filter(Transaction.reconciled == reconciled)
+    if transaction_type:
+        query = query.filter(Transaction.transaction_type == transaction_type)
     txns = query.order_by(Transaction.transaction_time.desc()).offset(skip).limit(limit).all()
     return [
         {
