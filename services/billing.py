@@ -47,10 +47,10 @@ def _generate_ref_no(prefix: str) -> str:
 
 def _create_transaction(
     db: Session,
-    bill_id: int,
-    amount: float,
-    transaction_type: str,
-    payment_method: str,
+    bill_id: int = None,
+    amount: float = 0.0,
+    transaction_type: str = "payment",
+    payment_method: str = "在线支付",
     reconciled: bool = False,
 ) -> Transaction:
     txn = Transaction(
@@ -64,6 +64,13 @@ def _create_transaction(
     )
     db.add(txn)
     return txn
+
+
+def _safe_notify(db: Session, **kwargs):
+    try:
+        create_notification_sync(db=db, **kwargs)
+    except Exception:
+        pass
 
 
 def process_departure(db: Session, departure_id: int, approved_by: str, approved: bool):
@@ -146,11 +153,13 @@ def process_departure(db: Session, departure_id: int, approved_by: str, approved
     if payment_status == "paid" and payable_after_deduction <= 0:
         notification_content = (
             f"您的退住申请已审批通过，账单总金额￥{settlement['total_amount']:.2f}，"
+            f"床位费￥{settlement['bed_fee']:.2f}，护理费￥{settlement['care_fee']:.2f}，"
             f"预存抵扣￥{prepaid_deduction:.2f}，无需额外支付。"
         )
     else:
         notification_content = (
             f"您的退住申请已审批通过，账单总金额￥{settlement['total_amount']:.2f}，"
+            f"床位费￥{settlement['bed_fee']:.2f}，护理费￥{settlement['care_fee']:.2f}，"
             f"预存抵扣￥{prepaid_deduction:.2f}，待付金额￥{payable_after_deduction:.2f}，请及时缴纳。"
         )
 
@@ -167,17 +176,18 @@ def process_departure(db: Session, departure_id: int, approved_by: str, approved
     for plan in care_plans:
         plan.status = "completed"
 
-    create_notification_sync(
+    db.commit()
+
+    _safe_notify(
         db=db,
         elderly_id=departure.elderly_id,
-        target_type="elderly",
+        target_type="family",
         target_id=departure.elderly_id,
         title="退住审批通过",
         content=notification_content,
-        notification_type="departure",
+        notification_type="bill",
     )
 
-    db.commit()
     db.refresh(departure)
     return departure
 
@@ -226,20 +236,83 @@ def process_payment(db: Session, bill_id: int, payment_method: str, use_prepaid:
     bill.payment_time = datetime.now()
     bill.payable_amount = 0.0
 
-    notification = Notification(
+    db.commit()
+
+    _safe_notify(
+        db=db,
         elderly_id=bill.elderly_id,
-        target_type="elderly",
+        target_type="family",
         target_id=bill.elderly_id,
         title="费用支付成功",
-        content=f"您的账单已支付成功，总金额￥{bill.total_amount:.2f}，"
-                f"预存抵扣￥{bill.prepaid_deduction:.2f}，实付￥{actual_payment_amount:.2f}。",
-        notification_type="payment",
+        content=(
+            f"您的账单已支付成功。总金额￥{bill.total_amount:.2f}，"
+            f"床位费￥{bill.bed_fee:.2f}，护理费￥{bill.care_fee:.2f}，"
+            f"预存抵扣￥{bill.prepaid_deduction:.2f}，实付￥{actual_payment_amount:.2f}。"
+        ),
+        notification_type="bill",
     )
-    db.add(notification)
 
-    db.commit()
     db.refresh(bill)
     return bill
+
+
+def supplementary_payment(db: Session, bill_id: int, amount: float, payment_method: str = "线下支付"):
+    bill = db.query(Bill).filter(Bill.id == bill_id).first()
+    if not bill:
+        return None
+
+    if bill.payment_status == "paid":
+        return {"success": False, "message": "账单已结清，无需补缴", "bill_id": bill_id}
+
+    if amount <= 0:
+        return {"success": False, "message": "补缴金额必须大于0", "bill_id": bill_id}
+
+    actual_amount = min(amount, bill.payable_amount)
+
+    _create_transaction(
+        db=db,
+        bill_id=bill.id,
+        amount=actual_amount,
+        transaction_type="supplementary_payment",
+        payment_method=payment_method,
+        reconciled=False,
+    )
+
+    bill.payable_amount = round(bill.payable_amount - actual_amount, 2)
+
+    if bill.payable_amount <= 0:
+        bill.payment_status = "paid"
+        bill.payment_method = payment_method
+        bill.payment_time = datetime.now()
+        bill.payable_amount = 0.0
+
+    db.commit()
+
+    _safe_notify(
+        db=db,
+        elderly_id=bill.elderly_id,
+        target_type="family",
+        target_id=bill.elderly_id,
+        title="补缴成功" if bill.payment_status == "paid" else "收到补缴款项",
+        content=(
+            f"已收到补缴￥{actual_amount:.2f}（{payment_method}），"
+            f"账单总金额￥{bill.total_amount:.2f}，"
+            f"预存抵扣￥{bill.prepaid_deduction:.2f}，"
+            f"已付￥{round(bill.total_amount - bill.prepaid_deduction - bill.payable_amount, 2):.2f}，"
+            f"{'账单已结清。' if bill.payment_status == 'paid' else f'剩余待付￥{bill.payable_amount:.2f}。'}"
+        ),
+        notification_type="bill",
+    )
+
+    db.refresh(bill)
+    return {
+        "success": True,
+        "bill_id": bill_id,
+        "supplementary_amount": actual_amount,
+        "payment_method": payment_method,
+        "remaining_payable": bill.payable_amount,
+        "payment_status": bill.payment_status,
+    }
 
 
 def recharge_prepaid(db: Session, elderly_id: int, amount: float):
@@ -268,19 +341,86 @@ def recharge_prepaid(db: Session, elderly_id: int, amount: float):
     )
     db.add(txn)
 
-    notification = Notification(
+    db.commit()
+
+    _safe_notify(
+        db=db,
         elderly_id=elderly_id,
-        target_type="elderly",
+        target_type="family",
         target_id=elderly_id,
         title="预存账户充值成功",
         content=f"您已成功充值￥{amount:.2f}，当前余额￥{account.balance:.2f}。",
-        notification_type="prepaid",
+        notification_type="bill",
     )
-    db.add(notification)
 
-    db.commit()
     db.refresh(account)
     return account
+
+
+def get_bill_detail(db: Session, bill_id: int):
+    bill = db.query(Bill).filter(Bill.id == bill_id).first()
+    if not bill:
+        return None
+
+    transactions = db.query(Transaction).filter(Transaction.bill_id == bill_id).order_by(
+        Transaction.transaction_time.asc()
+    ).all()
+
+    txn_list = []
+    total_prepaid_deduction = 0.0
+    total_paid = 0.0
+    total_supplementary = 0.0
+
+    for t in transactions:
+        entry = {
+            "id": t.id,
+            "amount": t.amount,
+            "transaction_type": t.transaction_type,
+            "payment_method": t.payment_method,
+            "transaction_time": t.transaction_time.isoformat() if t.transaction_time else None,
+            "reference_no": t.reference_no,
+            "reconciled": t.reconciled,
+        }
+        txn_list.append(entry)
+
+        if t.transaction_type == "prepaid_deduction":
+            total_prepaid_deduction += t.amount
+        elif t.transaction_type == "payment":
+            total_paid += t.amount
+        elif t.transaction_type == "supplementary_payment":
+            total_supplementary += t.amount
+
+    already_paid = round(total_paid + total_supplementary + total_prepaid_deduction, 2)
+
+    return {
+        "bill": {
+            "id": bill.id,
+            "elderly_id": bill.elderly_id,
+            "bed_fee": bill.bed_fee,
+            "care_fee": bill.care_fee,
+            "extra_service_fee": bill.extra_service_fee,
+            "total_amount": bill.total_amount,
+            "prepaid_deduction": bill.prepaid_deduction,
+            "payable_amount": bill.payable_amount,
+            "payment_status": bill.payment_status,
+            "payment_method": bill.payment_method,
+            "payment_time": bill.payment_time.isoformat() if bill.payment_time else None,
+            "billing_period_start": bill.billing_period_start.isoformat() if bill.billing_period_start else None,
+            "billing_period_end": bill.billing_period_end.isoformat() if bill.billing_period_end else None,
+        },
+        "breakdown": {
+            "bed_fee": bill.bed_fee,
+            "care_fee": bill.care_fee,
+            "extra_service_fee": bill.extra_service_fee,
+            "total_amount": bill.total_amount,
+            "prepaid_deduction": round(total_prepaid_deduction, 2),
+            "offline_paid": round(total_paid, 2),
+            "supplementary_paid": round(total_supplementary, 2),
+            "total_already_paid": already_paid,
+            "remaining_payable": bill.payable_amount,
+        },
+        "transactions": txn_list,
+    }
 
 
 def auto_reconcile(db: Session):

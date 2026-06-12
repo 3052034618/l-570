@@ -267,3 +267,15 @@ class MonthlyReport(Base):
     total_discharges = Column(Integer, default=0)
     departure_reasons = Column(Text)
     generated_at = Column(DateTime, default=datetime.now)
+
+
+class NotificationSubscription(Base):
+    __tablename__ = "notification_subscriptions"
+
+    id = Column(Integer, primary_key=True, index=True)
+    subscriber_type = Column(String(20), nullable=False)
+    subscriber_id = Column(Integer, nullable=False)
+    elderly_id = Column(Integer, ForeignKey("elderly.id"), nullable=True)
+    facility_id = Column(Integer, ForeignKey("facilities.id"), nullable=True)
+    notification_types = Column(Text, nullable=False)
+    created_at = Column(DateTime, default=datetime.now)

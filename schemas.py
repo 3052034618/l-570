@@ -316,3 +316,24 @@ class ElderlyOut(BaseModel):
 
     class Config:
         from_attributes = True
+
+
+class SubscriptionCreate(BaseModel):
+    subscriber_type: str
+    subscriber_id: int
+    elderly_id: Optional[int] = None
+    facility_id: Optional[int] = None
+    notification_types: str
+
+
+class SubscriptionOut(BaseModel):
+    id: int
+    subscriber_type: str
+    subscriber_id: int
+    elderly_id: Optional[int]
+    facility_id: Optional[int]
+    notification_types: str
+    created_at: datetime
+
+    class Config:
+        from_attributes = True
